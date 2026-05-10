@@ -80,3 +80,18 @@ The Phase 1 ETW probes stay in place after Phase 2 ships. Re-run the same 3-minu
 - **BSOD potential is real.** Async IoCompletion + DPC + WDFWORKITEM coordination is the most BSOD-prone area of the driver. We use the existing instrumentation channel to validate at each step.
 - **Test machine should snapshot before each .sys swap.** Driver verifier on usbip2_ude during dev is recommended (`verifier /flags 0xFFFF /driver usbip2_ude.sys`).
 - **All commits go to a new branch `phase2-async-recv-pool`** off of `phase1-instrumentation`.
+
+## Analysis subtleties uncovered while planning Phase 2
+
+The Phase 1 numbers told a more nuanced story than the original design assumed:
+
+- `hdr_us` **min = 4 µs**, **avg = 464 ms**, **max = 688 ms**. The 4 µs floor proves recv-machinery overhead is negligible — the kernel returns instantly when data is buffered. The 464 ms avg means **the TCP receive buffer is empty most of the time** — bytes simply aren't arriving from the customer.
+- The async-pool's value isn't "drain TCP faster." TCP delivers in order; multiple async receives on one socket are serialized by WSK. Bytes arrive when they arrive.
+- The async-pool's **real** value is:
+  1. We don't add our ~50 µs of per-iteration processing to the round-trip critical path. Saves ~25 ms/sec at 500 URB/sec.
+  2. The completion path stops blocking new SUBMITs from MBIM upstairs. If MBIM was throttling itself because our `UdecxUrbComplete` was serialized behind sync recv, lifting that constraint lets the upper stack pipeline.
+- The customer-side `dorssel/usbipd-win` likely has the SAME synchronous-recv anti-pattern in mirror image. Full MBIM-class throughput probably needs the same patch shape on the server side too. **That's a separate effort** — record it as a follow-up. Tackle the client-side fix first because it's where the symptom manifests (the flap-detach happens because our client falls behind).
+
+## Open question — record + revisit
+
+Why is `hdr_us` so high (~464 ms) when MiFi 8000 is actively attached? Customer-side processing latency? Customer-side serialization? Network RTT alone (~300 ms RTT measured) doesn't quite account for 464 ms. Worth instrumenting the server side similarly before going deep on Phase 2 implementation — we may discover the bottleneck is symmetric and the fix needs to land on both sides simultaneously.
