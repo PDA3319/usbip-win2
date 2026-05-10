@@ -657,13 +657,67 @@ PAGED auto recv_usbip_header(_Inout_ wsk_context &ctx)
 	return validate_header(ctx.hdr) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
+/*
+ * Phase 1 instrumentation (TUH fork, branch phase1-instrumentation).
+ *
+ * The MBIM/MiFi-class stall manifests as "5-7s of URBs flowing, then a 30s
+ * pause, repeat forever". Hypothesis (per the Linux↔Linux + SPICE usbredir
+ * comparison in our research notes): the recv_loop below is fully synchronous
+ * and one-URB-at-a-time. At ~500 URB/sec a 2 ms budget per iteration is the
+ * theoretical ceiling; if any phase (header recv / payload recv / ret_submit /
+ * UdecxUrbComplete) exceeds that, the kernel TCP buffer backs up, the Linux
+ * server's send blocks, and the device-side function driver eventually gives
+ * up — UDE then runs UdecxUsbDevicePlugOutAndDelete, which schedules a
+ * 30-second reattach via persistent.cpp's `enum { DELAY = 30 }`. That timer
+ * is what we see, but it's the SYMPTOM, not the cause.
+ *
+ * To confirm vs refute, this build prints a per-iteration timing line via
+ * the existing FLAG_WSK channel:
+ *
+ *   [phase1] iter N seq=S hdr_us=A lookup_us=B payload_us=C submit_us=D complete_us=E total_us=F
+ *
+ * Capture via:
+ *   tracelog.exe -start tuhP1 -guid #ed18c9c5-8322-48ae-bf78-d01d898a1562 \
+ *                -level 5 -flag 0x10 -f C:\trace\phase1.etl -rt
+ *   (FLAG_WSK is bit 4 → 0x10; level 5 = VERBOSE)
+ *
+ * If hdr+payload dominate iteration time and total_us is consistently > 2000us
+ * under MiFi load, the bottleneck is the synchronous wsk::receive — fix is
+ * the async-pool rewrite planned for phase 2.
+ */
+struct Phase1Iter {
+	LARGE_INTEGER t0{}, t_after_hdr{}, t_after_payload{}, t_after_submit{}, t_after_complete{};
+	LARGE_INTEGER freq{};
+	ULONG seqnum{};
+	static inline volatile LONG s_iter_count{};
+
+	// KeQueryPerformanceCounter returns the counter and OPTIONALLY writes the
+	// frequency to the OUT parameter. We snapshot the frequency once on the
+	// first call so subsequent calls can pass nullptr (slightly cheaper).
+	Phase1Iter() { t0 = KeQueryPerformanceCounter(&freq); }
+
+	LARGE_INTEGER tick() const { return KeQueryPerformanceCounter(nullptr); }
+
+	ULONG to_us(LARGE_INTEGER end, LARGE_INTEGER start) const
+	{
+		auto ticks = end.QuadPart - start.QuadPart;
+		return freq.QuadPart ? ULONG((ticks * 1000000ULL) / freq.QuadPart) : 0;
+	}
+};
+
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void recv_loop(_Inout_ device_ctx &dev, _Inout_ wsk_context &ctx)
 {
 	PAGED_CODE();
 
-	for (NTSTATUS status{}; !(status || get_flag(dev.unplugged) || recv_usbip_header(ctx)); ) {
+	for (NTSTATUS status{}; !(status || get_flag(dev.unplugged)); ) {
+
+		Phase1Iter ph;
+		auto iter_n = InterlockedIncrement(&Phase1Iter::s_iter_count);
+		if (auto err = recv_usbip_header(ctx)) { status = err; break; }
+		ph.t_after_hdr = ph.tick();
+		ph.seqnum = ctx.hdr.seqnum;
 
 		NT_ASSERT(!ctx.request); // must be completed and zeroed on every loop
 		ctx.request = ret_command(ctx);
@@ -676,11 +730,29 @@ PAGED void recv_loop(_Inout_ device_ctx &dev, _Inout_ wsk_context &ctx)
 			auto f = ctx.request ? recv_payload : drain_payload;
 			status = f(ctx, sz);
 		}
+		ph.t_after_payload = ph.tick();
 
 		if (auto &req = ctx.request) {
 			auto st = status ? status : ret_submit(ctx);
+			ph.t_after_submit = ph.tick();
 			complete_and_set_null(req, st);
+		} else {
+			ph.t_after_submit = ph.t_after_payload;
 		}
+		ph.t_after_complete = ph.tick();
+
+		// WPP's TraceWSK only fits ~6 ULONGs per call, so emit two correlated
+		// lines per iteration. Match by iter number when post-processing.
+		TraceWSK("[phase1.a] iter=%lu seq=%lu hdr_us=%lu payload_us=%lu",
+			(unsigned long)iter_n,
+			(unsigned long)ph.seqnum,
+			ph.to_us(ph.t_after_hdr, ph.t0),
+			ph.to_us(ph.t_after_payload, ph.t_after_hdr));
+		TraceWSK("[phase1.b] iter=%lu submit_us=%lu complete_us=%lu total_us=%lu",
+			(unsigned long)iter_n,
+			ph.to_us(ph.t_after_submit, ph.t_after_payload),
+			ph.to_us(ph.t_after_complete, ph.t_after_submit),
+			ph.to_us(ph.t_after_complete, ph.t0));
 	}
 }
 

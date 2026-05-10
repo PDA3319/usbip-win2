@@ -14,3 +14,10 @@ ARM64
 /userspace/resources/messages.rc
 /userspace/resources/MSG*.bin
 /userspace/wusbip/vcpkg_installed
+
+# TUH fork — Phase 1 toolchain assets (do not commit)
+nuget.exe
+vcpkg/buildtrees/
+vcpkg/downloads/
+vcpkg/installed/
+vcpkg/packages/
